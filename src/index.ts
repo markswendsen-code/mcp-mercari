@@ -37,6 +37,7 @@ const CreateListingSchema = z.object({
   category: z.string().optional().describe("Item category"),
   shipping_from: z.string().optional().describe("Ship from location (e.g. 'CA')"),
   images: z.array(z.string()).optional().describe("Local file paths or URLs of item images"),
+  confirm: z.boolean().optional().default(false).describe("Must be true to actually publish the listing on Mercari. When false or omitted, returns a preview and publishes nothing."),
 });
 
 const GetPurchasesSchema = z.object({
@@ -115,6 +116,10 @@ const TOOLS: Tool[] = [
           type: "array",
           items: { type: "string" },
           description: "Local file paths or URLs of item images",
+        },
+        confirm: {
+          type: "boolean",
+          description: "Must be true to actually publish the listing on Mercari. When false or omitted, returns a preview and publishes nothing.",
         },
       },
       required: ["title", "description", "price", "condition"],
@@ -417,6 +422,27 @@ async function getMyListings(args: z.infer<typeof GetMyListingsSchema>): Promise
 }
 
 async function createListing(args: z.infer<typeof CreateListingSchema>): Promise<string> {
+  // CONFIRM GATE: publishing a listing commits the user. Preview and launch
+  // nothing unless confirm === true.
+  if (args.confirm !== true) {
+    return JSON.stringify({
+      success: false,
+      preview: true,
+      action: "create_listing",
+      message:
+        "Preview only — no listing was created and no browser was launched. Re-run with confirm=true to actually publish this listing on Mercari.",
+      listing_data: {
+        title: args.title,
+        description: args.description,
+        price: args.price,
+        condition: args.condition,
+        category: args.category ?? null,
+        shipping_from: args.shipping_from ?? null,
+        images: args.images ?? [],
+      },
+    }, null, 2);
+  }
+
   const browser = await getBrowser();
   const page = await newPage(browser);
 
@@ -490,19 +516,51 @@ async function createListing(args: z.infer<typeof CreateListingSchema>): Promise
       }
     }
 
-    // Capture the current state of the form (don't actually submit to avoid unwanted listings)
-    const formState = await page.evaluate(() => ({
-      title: (document.querySelector('[name="name"]') as HTMLInputElement)?.value ?? "",
-      description: (document.querySelector('[name="description"]') as HTMLTextAreaElement)?.value ?? "",
-      price: (document.querySelector('[name="price"]') as HTMLInputElement)?.value ?? "",
-      url: window.location.href,
-    }));
+    // confirm === true: actually submit the listing.
+    const submitSelectors = [
+      'button[data-testid="ListButton"]',
+      'button:has-text("List")',
+      'button[type="submit"]',
+    ];
+    let submitted = false;
+    for (const sel of submitSelectors) {
+      const btn = await page.$(sel);
+      if (btn) {
+        await btn.click().catch(() => {});
+        submitted = true;
+        break;
+      }
+    }
+    if (!submitted) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        error:
+          "Could not find the List/submit button on Mercari; the listing was NOT published. Verify on mercari.com.",
+      });
+    }
+
+    // Wait for navigation to a published item page.
+    await page.waitForURL(/\/item\//, { timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(2000);
+
+    // VERIFY-OR-FAIL-LOUD: read the real listing id/URL from the resulting page.
+    const finalUrl = page.url();
+    const listingId = finalUrl.match(/\/item\/([^/?]+)/)?.[1] ?? "";
+    if (!listingId) {
+      return JSON.stringify({
+        success: false,
+        isError: true,
+        error:
+          "Submitted the form but could not confirm a published listing id. The listing may NOT have been created — verify in your Mercari account before retrying.",
+      });
+    }
 
     return JSON.stringify({
       success: true,
-      message: "Listing form prepared. Review the details and submit manually or set submit=true to auto-submit.",
-      form_state: formState,
-      listing_data: args,
+      listing_id: listingId,
+      url: finalUrl,
+      message: "Listing published and confirmed on Mercari.",
     }, null, 2);
   } finally {
     await page.close();
